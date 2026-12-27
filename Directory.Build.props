@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <!-- no paths of the computer it was built on; the tests need theirs to find tools/7z.exe -->
+    <Deterministic>true</Deterministic>
+    <PathMap Condition="!$(MSBuildProjectName.EndsWith('Tests'))">$(MSBuildThisFileDirectory)=/_/</PathMap>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+</Project>
