@@ -144,7 +144,7 @@ internal sealed class FindPanel : UserControl
     /// <summary>The list follows the active pane until the user changes it.</summary>
     public void Follow(string folder)
     {
-        if (Computer.IsRoot(folder) || CollectionStore.IsCollection(folder) || Network.IsRoot(folder) || Network.IsServer(folder)) return;
+        if (PhonePath.Is(folder) || Computer.IsRoot(folder) || CollectionStore.IsCollection(folder) || Network.IsRoot(folder) || Network.IsServer(folder)) return;
         _current = folder;
         if (_lock.Checked) return;
         _folders.Items.Clear();

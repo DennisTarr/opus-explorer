@@ -11,5 +11,5 @@ public static class Computer
     public static bool IsDrive(string path) => path.Length is 2 or 3 && path[1] == ':' && char.IsAsciiLetter(path[0]) && (path.Length == 2 || path[2] is '\\' or '/');
 
     /// <summary>Drives, computers, shares and the lists of them: nothing that can be deleted, renamed, moved or copied as a whole.</summary>
-    public static bool IsWhole(string path) => IsRoot(path) || IsDrive(path) || Network.IsPlace(path);
+    public static bool IsWhole(string path) => IsRoot(path) || IsDrive(path) || Network.IsPlace(path) || PhonePath.IsWhole(path);
 }

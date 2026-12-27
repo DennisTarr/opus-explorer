@@ -102,15 +102,29 @@ internal sealed class ViewerPanel : UserControl
                 path = Places.Unpack([path], Places.NewFolder("view"), CancellationToken.None)[0];
             }
             string type = Path.GetExtension(path);
+            bool phone = PhonePath.Is(path);
+            if (phone && !Pictures.Contains(type) && !MediaFolder.IsVideo(path) && !MediaFolder.IsPicture(path))
+            {
+                if (entry.Size > UnpackLimit) throw new IOException("Too large to fetch from the phone for the viewer.");
+                path = Places.Fetch([path], Places.NewPhoneFolder(), UnpackLimit, () => load != _load)[0];
+                phone = false;
+            }
             var share = FileShare.ReadWrite | FileShare.Delete;
             if (Pictures.Contains(type) && entry.Size < 300 << 20)
             {
                 var data = new MemoryStream();
-                using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, share)) file.CopyTo(data); // the file itself stays free
+                if (phone) Phones.All.Load(path, data, () => load != _load); // private, nothing of it goes to the disk
+                else using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, share)) file.CopyTo(data); // the file itself stays free
                 var image = Image.FromStream(data);
                 Turn(image);
                 facts = $"{image.Width} x {image.Height}, {facts}";
                 show = () => { _pictureData = data; _picture.Image = image; _picture.Visible = true; };
+            }
+            else if (phone) // films, and pictures Windows cannot open directly
+            {
+                var image = Thumbnails.Best(path, 1024, 256) ?? throw new IOException("The phone has no preview of this file. Double-click fetches and opens it.");
+                facts += ", small preview from the phone";
+                show = () => { _picture.Image = image; _picture.Visible = true; };
             }
             else if (TextFiles.Contains(type) || PreviewHandler.For(type) == null && LooksLikeText(path, share))
             {

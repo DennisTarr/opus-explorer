@@ -56,6 +56,7 @@ internal sealed class MainForm : Form
         _source = _upper;
         _jobs = new JobQueue(this);
         _jobs.Changed += AddUndo;
+        _jobs.FoldersTouched += PhoneChanged;
         _jobs.Finished += () => { _upper.Reload(); _lower.Reload(); RereadTrees(); };
         _find = new FindPanel(settings) { Dock = DockStyle.Bottom, Visible = false };
         _find.CloseWanted += () => ShowFind(false);
@@ -135,6 +136,8 @@ internal sealed class MainForm : Form
             _find.StopSearch();
             _jobs.StopAll();
             Remember();
+            _viewer.Release();
+            Places.ForgetPhoneFiles();
         };
     }
 
@@ -225,7 +228,7 @@ internal sealed class MainForm : Form
     private void CreateArchive()
     {
         if (Chosen() is not { Count: > 0 } paths) return;
-        if (paths.Any(p => CollectionStore.IsCollection(p) || Computer.IsWhole(p) || Places.InArchive(p))) { Guard(() => throw new IOException("Choose files and folders on a drive.")); return; }
+        if (paths.Any(p => CollectionStore.IsCollection(p) || Computer.IsWhole(p) || Places.NeedsCopy(p))) { Guard(() => throw new IOException("Choose files and folders on a drive.")); return; }
         string folder = _source.IsCollection ? Path.GetDirectoryName(paths[0])! : _source.Folder;
         string name = paths.Count == 1 ? Directory.Exists(paths[0]) ? Path.GetFileName(paths[0]) : Path.GetFileNameWithoutExtension(paths[0]) : Path.GetFileName(folder) is { Length: > 0 } f ? f : "Archive";
         using var form = new CreateArchiveForm(folder, name);
@@ -247,7 +250,7 @@ internal sealed class MainForm : Form
         var archives = ChosenArchives();
         if (archives.Count == 0) { Guard(() => throw new IOException("Choose one or more archives first.")); return; }
         string other = Other.Folder;
-        bool usable = _settings.Dual && !Other.IsCollection && !Computer.IsRoot(other) && !Network.IsRoot(other) && !Network.IsServer(other) && ArchivePath.Parse(other) == null;
+        bool usable = _settings.Dual && !PhonePath.Is(other) && !Other.IsCollection && !Computer.IsRoot(other) && !Network.IsRoot(other) && !Network.IsServer(other) && ArchivePath.Parse(other) == null;
         ExtractTo(archives, usable ? other : Path.GetDirectoryName(archives[0])!);
     }
 
@@ -294,7 +297,7 @@ internal sealed class MainForm : Form
         if (CollectionStore.IsCollection(folder)) Add("&Add to this collection", () => Transfer(JobKind.Copy, paths, folder));
         else
         {
-            bool packed = paths.Any(Places.InArchive), disk = ArchivePath.Parse(folder) == null;
+            bool packed = paths.Any(Places.InArchive), disk = !PhonePath.Is(folder) && !paths.Any(PhonePath.Is) && ArchivePath.Parse(folder) == null;
             Add("&Copy here", () => Transfer(JobKind.Copy, paths, folder));
             if (canMove && !packed && !paths.All(p => Pane.SamePath(Path.GetDirectoryName(p) ?? "", folder))) Add("&Move here", () => Transfer(JobKind.Move, paths, folder));
             if (disk && !packed) Add("Create &shortcut here", () => CreateShortcuts(paths, folder));
@@ -368,6 +371,8 @@ internal sealed class MainForm : Form
                 if (Path.GetDirectoryName(path) is { } parent) _reread.Add(parent);
     }
 
+    private void PhoneChanged(List<string> folders) { lock (_reread) foreach (string folder in folders) _reread.Add(folder); }
+
     /// <summary>Waits for the running jobs, because they keep temporary folders beside the destination.</summary>
     private void RereadTrees()
     {
@@ -422,6 +427,13 @@ internal sealed class MainForm : Form
         string list = _source.IsCollection ? CollectionStore.NameOf(_source.Folder) : "";
         _jobs.Start($"Rename {entries.Count} items", work =>
         {
+            if (PhonePath.Is(entries[0].FullPath))
+            {
+                var known = Phones.All.List(entries[0].Folder, work.Token).Select(e => e.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                try { Renamer.Run(Renamer.Preview(entries, form.Rule, known.Contains), (from, to) => Phones.All.Rename(entries.Find(e => e.FullPath == from) ?? Phones.All.Get(from), Path.GetFileName(to))); }
+                finally { PhoneChanged([entries[0].Folder]); }
+                return;
+            }
             var lines = Renamer.Preview(entries, form.Rule, Path.Exists);
             var changes = Renamer.Run(lines, (from, to) => work.OrAsAdmin(from, () => MoveItem(from, to), a => a.Rename(from, to)));
             work.Remember($"Rename {lines.Count(l => l.Changes)} items", changes);
@@ -497,7 +509,7 @@ internal sealed class MainForm : Form
     {
         var folders = _source.List.SelectedEntries().Where(e => e.IsDirectory).Select(e => e.FullPath).ToList();
         if (folders.Count == 0) folders.Add(_source.Folder);
-        folders.RemoveAll(f => Computer.IsRoot(f) || CollectionStore.IsCollection(f) || Network.IsRoot(f) || Network.IsServer(f) || ArchivePath.Parse(f) != null);
+        folders.RemoveAll(f => PhonePath.Is(f) || Computer.IsRoot(f) || CollectionStore.IsCollection(f) || Network.IsRoot(f) || Network.IsServer(f) || ArchivePath.Parse(f) != null);
         var form = new DuplicatesForm(folders);
         form.ShowWanted += (folder, file) => { _source.Go(folder, file); Activate(); };
         form.DeleteWanted += files =>
@@ -1044,7 +1056,16 @@ internal sealed class MainForm : Form
         try
         {
             var drives = Drives.Usable();
-            BeginInvoke(() => { _bars.SetDrives(drives); foreach (var pane in new[] { _upper, _lower }) if (Computer.IsRoot(pane.Folder)) pane.Reload(); });
+            var phones = Phones.All.Names();
+            BeginInvoke(() =>
+            {
+                _bars.SetDrives(drives);
+                foreach (var pane in new[] { _upper, _lower })
+                {
+                    pane.Tree.ShowPhones(phones);
+                    if (Computer.IsRoot(pane.Folder) || PhonePath.Is(pane.Folder) && pane.Failed) pane.Reload(); // plugged in or unlocked
+                }
+            });
             foreach (string folder in Drives.SpecialFolders()) Drives.LoadIcon(folder);
             BeginInvoke(() => { _upper.RefreshIcons(); _lower.RefreshIcons(); });
             foreach (var d in drives.OrderBy(d => d.Network))
@@ -1143,6 +1164,29 @@ internal sealed class MainForm : Form
     {
         if (paths.Count == 0) return;
         if (paths.Any(Computer.IsWhole)) { Guard(() => throw new IOException("This is a whole drive, a computer or a share. Open it and choose the files in it.")); return; }
+        if (paths.Any(PhonePath.Is))
+        {
+            if (!paths.All(PhonePath.Is)) { Guard(() => throw new IOException("Delete files on the phone and on the computer separately.")); return; }
+            // the only question whose answer cannot be repaired by anything, so Enter does not delete
+            string about = paths.Count == 1 ? $"\"{Path.GetFileName(paths[0])}\"" : $"these {paths.Count} items";
+            if (MessageBox.Show(this, $"Delete {about} FROM THE PHONE? Folders are deleted with everything in them.\n\nPhones have no recycle bin here, this cannot be undone.", "Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            _viewer.Release();
+            LeaveFolders(paths);
+            _jobs.Start($"Delete {(paths.Count == 1 ? Path.GetFileName(paths[0]) : paths.Count + " items")} from the phone", work =>
+            {
+                try
+                {
+                    int total = paths.Sum(p => Phones.All.Count(p, work.Token)), done = 0;
+                    foreach (string path in paths)
+                    {
+                        Phones.All.Erase(path, work.Token, gone => work.Report("Deleting", ++done, total, Path.GetFileName(gone)));
+                        Log.Write("Deleted from the phone: " + path);
+                    }
+                }
+                finally { PhoneChanged(paths.Select(p => Path.GetDirectoryName(p)!).Distinct().ToList()); }
+            }, Path.GetDirectoryName(paths[0]) ?? "");
+            return;
+        }
         permanent |= _settings.DeleteDirectly;
         _viewer.Release();
         string what = tree && !CollectionStore.IsCollection(paths[0]) ? $"the folder \"{paths[0]}\" with everything in it" : paths.Count == 1 ? $"\"{Path.GetFileName(paths[0])}\"" : $"these {paths.Count} items";
@@ -1232,6 +1276,18 @@ internal sealed class MainForm : Form
                 _jobs.Start($"Rename in {Path.GetFileName(place.Archive)}", work => work.Unlock(() => { Places.Archives.Rename(place.Archive, place.Inner, name, work.Token); return true; }));
                 return;
             }
+            if (PhonePath.Is(entry.FullPath))
+            {
+                if (name.Trim('.', ' ').Length == 0) throw new IOException("This name cannot be used.");
+                _jobs.Start($"Rename {entry.Name}", work =>
+                {
+                    Phones.All.Rename(entry, name);
+                    Log.Write($"Renamed on the phone: {entry.FullPath} to {name}");
+                    PhoneChanged([entry.Folder]);
+                    BeginInvoke(() => pane.Reload(target));
+                });
+                return;
+            }
             OrAsAdmin($"Rename {entry.Name}", entry.FullPath, () => { if (entry.IsDirectory) Directory.Move(entry.FullPath, target); else File.Move(entry.FullPath, target); }, a => a.Rename(entry.FullPath, target), () =>
             {
             Log.Write($"Renamed {entry.FullPath} to {name}");
@@ -1253,6 +1309,7 @@ internal sealed class MainForm : Form
             if (Prompts.Text(this, "New collection", "Name:", "") is { Length: > 0 } list) Places.Collections.Add(list, []);
             return;
         }
+        if (PhonePath.Is(_source.Folder) && PhonePath.Parts(_source.Folder).Length < 2) throw new IOException(Places.PhoneOpen);
         if (Computer.IsRoot(_source.Folder)) throw new IOException("Folders can only be created on a drive. Open one first.");
         if (Network.IsRoot(_source.Folder) || Network.IsServer(_source.Folder)) throw new IOException("Folders can only be created inside a share.");
         if (Prompts.Text(this, "New folder", "Name:", "New folder") is not { Length: > 0 } name) return;
@@ -1268,6 +1325,12 @@ internal sealed class MainForm : Form
             return;
         }
         string path = Path.Combine(_source.Folder, name);
+        if (PhonePath.Is(path))
+        {
+            var at = _source;
+            _jobs.Start($"New folder {name}", work => { Phones.All.CreateFolder(path); PhoneChanged([at.Folder]); BeginInvoke(() => at.Reload(path)); });
+            return;
+        }
         if (Path.Exists(path)) throw new IOException("This name already exists.");
         var pane = _source;
         OrAsAdmin($"New folder {name}", path, () => Directory.CreateDirectory(path), a => a.CreateFolder(path), () => { AddUndo($"New folder {name}", new Changes { Folders = [path] }); pane.Reload(path); });
@@ -1276,12 +1339,28 @@ internal sealed class MainForm : Form
     private void ToClipboard(bool cut)
     {
         if (Chosen() is not { Count: > 0 } paths || paths.Any(p => CollectionStore.IsCollection(p) || Computer.IsWhole(p))) return;
+        if (paths.Any(PhonePath.Is))
+        {
+            // fetching everything now would take long, so the files are copied when they are pasted
+            Guard(() => { var data = new DataObject(); data.SetData(PhoneList, new MemoryStream(System.Text.Encoding.UTF8.GetBytes((cut ? "move" : "copy") + "\n" + string.Join('\n', paths)))); Clipboard.SetDataObject(data, true, 5, 100); });
+            _source.Hint("Now paste in a folder in Opus Explorer");
+            return;
+        }
         bool packed = paths.Any(Places.InArchive);
         WithRealFiles(paths, false, real => Clipboard.SetDataObject(Pane.FileData(real, cut && !packed), true, 5, 100));
     }
 
+    private const string PhoneList = "OpusExplorerPhoneFiles";
+
     private void Paste() => Guard(() =>
     {
+        if (Clipboard.GetDataObject()?.GetData(PhoneList) is MemoryStream list)
+        {
+            string[] lines = System.Text.Encoding.UTF8.GetString(list.ToArray()).Split('\n');
+            Transfer(lines[0] == "move" ? JobKind.Move : JobKind.Copy, lines.Where(PhonePath.Is).ToList(), _source.Folder);
+            if (lines[0] == "move") Clipboard.Clear();
+            return;
+        }
         if (Clipboard.GetDataObject() is not { } data || data.GetData(DataFormats.FileDrop) is not string[] { Length: > 0 } paths) return;
         bool cut = data.GetData("Preferred DropEffect") is MemoryStream s && (s.ReadByte() & 2) != 0;
         cut &= !_source.IsCollection;
@@ -1309,6 +1388,11 @@ internal sealed class MainForm : Form
     private void Properties()
     {
         string at = _source.List.SelectedEntries().FirstOrDefault()?.FullPath ?? _source.Folder;
+        if (PhonePath.Is(at))
+        {
+            if (_source.List.SelectedEntries().FirstOrDefault() is { } e) MessageBox.Show(this, $"{e.FullPath}\n\n" + (e.IsDirectory ? "Folder" : $"{Texts.Size(e.Size)} ({e.Size:N0} bytes)") + (e.Modified == default ? "" : $"\n{e.Modified:g}"), "Properties");
+            return;
+        }
         if (!Computer.IsRoot(at) && !Network.IsRoot(at) && !Network.IsServer(at)) ShowProperties();
     }
     private void ShowProperties() => ShellActions.Properties((_source.List.SelectedEntries().FirstOrDefault()?.FullPath ?? _source.Folder) is var path && ArchivePath.Parse(path) is { } place ? place.Archive : path);
@@ -1332,7 +1416,7 @@ internal sealed class MainForm : Form
     private void OpenEntry(Pane pane, FileEntry entry)
     {
         bool archive = ArchivePath.HasArchiveName(entry.Name);
-        if (entry.IsDirectory || archive && !Places.InArchive(entry.FullPath)) { Guard(() => pane.Go(entry.FullPath)); return; }
+        if (entry.IsDirectory || archive && !Places.NeedsCopy(entry.FullPath)) { Guard(() => pane.Go(entry.FullPath)); return; }
         bool edit = !archive && ArchivePath.Parse(entry.FullPath) is { Inner.Length: > 0, CanChange: true } place && !place.Archive.StartsWith(Settings.CacheFolder, StringComparison.OrdinalIgnoreCase);
         if (edit) { WithRealFiles([entry.FullPath], false, real => { _edited.Add(new Edited(real[0], ArchivePath.Parse(entry.FullPath)!) { Time = File.GetLastWriteTimeUtc(real[0]) }); ShellActions.Open(real[0]); }); return; }
         // an archive inside an archive is unpacked first and then opened as a folder
@@ -1342,6 +1426,17 @@ internal sealed class MainForm : Form
     /// <summary>Unpacks files from archives first. They are marked read only when changes to them would be lost.</summary>
     private void WithRealFiles(IReadOnlyList<string> paths, bool readOnly, Action<List<string>> action)
     {
+        if (paths.Any(PhonePath.Is))
+        {
+            _jobs.Start("Fetch " + (paths.Count == 1 ? Path.GetFileName(paths[0]) : paths.Count + " items"), work =>
+            {
+                string stage = Places.NewPhoneFolder();
+                if (work.Run(JobKind.Copy, paths, stage).Problems.Count > 0) return; // it has said why
+                foreach (string file in Directory.GetFiles(stage)) File.SetAttributes(file, FileAttributes.ReadOnly); // changes would not reach the phone
+                BeginInvoke(() => Guard(() => action(paths.Select(p => Places.PhoneCopy(stage, p)).ToList())));
+            }, Path.GetDirectoryName(paths[0]) ?? "");
+            return;
+        }
         var packed = paths.Where(Places.InArchive).ToList();
         if (packed.Count == 0) { Guard(() => action(paths.ToList())); return; }
         _jobs.Start("Unpack " + (packed.Count == 1 ? Path.GetFileName(packed[0]) : packed.Count + " items"), work =>
@@ -1359,6 +1454,15 @@ internal sealed class MainForm : Form
         if (paths.Any(Computer.IsWhole)) throw new IOException("This is a whole drive, a computer or a share. Open it and choose the files in it.");
         if (Computer.IsRoot(destination)) throw new IOException("Files can only be put on a drive. Open one first.");
         if (Network.IsRoot(destination) || Network.IsServer(destination)) throw new IOException("Files can only be put into a share. Open one first.");
+        if (PhonePath.Is(destination) && PhonePath.Parts(destination).Length < 2) throw new IOException(Places.PhoneOpen);
+        if (PhonePath.Is(destination) && paths.Any(p => CollectionStore.IsCollection(p) || Places.InArchive(p))) throw new IOException("Copy these files to a folder on a drive first, then to the phone.");
+        if (paths.Any(PhonePath.Is) || PhonePath.Is(destination))
+        {
+            if (PhonePath.Is(destination) && !paths.Any(PhonePath.Is)) { _jobs.Add(kind, paths, destination); return; }
+            if (CollectionStore.IsCollection(destination) || ArchivePath.Parse(destination) != null || !paths.All(PhonePath.Is)) throw new IOException("Files from a phone can only be copied to a folder on a drive.");
+            _jobs.Add(kind, paths, destination);
+            return;
+        }
         if (paths.Any(CollectionStore.IsCollection)) throw new IOException("A collection is only a list. Open it and copy the files in it.");
         if (CollectionStore.IsCollection(destination))
         {
@@ -1416,6 +1520,7 @@ internal sealed class MainForm : Form
         {
             _background?.Dispose();
             _background = new ContextMenuStrip();
+            if (PhonePath.Is(pane.Folder)) { _background.Items.AddRange([Item("Paste", "Ctrl+V", Paste), Item("New folder", "F7", NewFolder), Item("Refresh", "F5", RefreshAll)]); _background.Show(at); return; }
             _background.Items.AddRange([Item("Paste", "Ctrl+V", Paste), Item("New folder", "F7", NewFolder), Item("Refresh", "F5", RefreshAll), Item("Command prompt here", "", Prompt), new ToolStripSeparator(), Item("Properties", "", Properties)]);
             _background.Show(at);
             return;
@@ -1426,6 +1531,16 @@ internal sealed class MainForm : Form
             _background?.Dispose(); // the Windows menu would wait for the computer
             _background = new ContextMenuStrip();
             _background.Items.AddRange([Item("Open", "Enter", () => OpenEntry(pane, entries[0])), Item("Open in new tab", "", () => pane.NewTab(paths[0])), Item("Copy full path", "Ctrl+Shift+C", () => CopyNames(true))]);
+            _background.Show(at);
+            return;
+        }
+        if (paths.Any(PhonePath.Is))
+        {
+            _background?.Dispose();
+            _background = new ContextMenuStrip();
+            _background.Items.Add(Item("Open", "Enter", () => OpenEntry(pane, entries[0])));
+            if (!paths.Any(PhonePath.IsWhole)) _background.Items.AddRange([Item("Copy to other pane", "", () => Send(JobKind.Copy)), Item("Move to other pane", "", () => Send(JobKind.Move)), new ToolStripSeparator(), Item("Cut", "Ctrl+X", () => ToClipboard(true)), Item("Copy", "Ctrl+C", () => ToClipboard(false)), Item("Rename", "F2", RenameSelected), Item("Delete", "Del", () => Delete(false)), new ToolStripSeparator()]);
+            _background.Items.AddRange([Item("Copy full path", "Ctrl+Shift+C", () => CopyNames(true)), Item("Properties", "", Properties)]);
             _background.Show(at);
             return;
         }

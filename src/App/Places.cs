@@ -13,6 +13,33 @@ internal static class Places
     /// <summary>True for files and folders inside an archive, false for the archive itself.</summary>
     public static bool InArchive(string path) => ArchivePath.Parse(path) is { Inner.Length: > 0 };
 
+    /// <summary>On a phone, or in an archive: programs need a copy on a disk.</summary>
+    public static bool NeedsCopy(string path) => PhonePath.Is(path) || InArchive(path);
+    public const string PhoneOpen = "Open a storage of the phone first.";
+
+    private static readonly System.Collections.Concurrent.ConcurrentBag<string> FromPhone = [];
+    /// <summary>For files of a phone that are opened. They are private, so the folder goes when the program ends.</summary>
+    public static string NewPhoneFolder() { string folder = NewFolder("phone"); FromPhone.Add(folder); return folder; }
+    public static void ForgetPhoneFiles()
+    {
+        while (FromPhone.TryTake(out string? folder))
+            try { if (Directory.Exists(folder)) Eraser.Delete(folder); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } // still open in a program, CleanCache gets it later
+    }
+
+    /// <summary>Copies files and folders of a phone into a folder without questions.</summary>
+    public static List<string> Fetch(IReadOnlyList<string> paths, string stage, long limit = long.MaxValue, Func<bool>? stop = null)
+    {
+        var job = new FileJob(JobKind.Copy, paths, stage) { Reader = Phones.All };
+        job.Progress += () => { if (job.BytesTotal > limit || stop?.Invoke() == true) job.Cancel(); };
+        job.Run();
+        if (job.BytesTotal > limit) throw new IOException($"This is more than {Texts.Size(limit)}. Copy it to a folder first.");
+        if (job.State == JobState.Cancelled) throw new IOException("Stopped.");
+        if (job.Problems is [var problem, ..]) throw new IOException($"{Path.GetFileName(problem.Path)}: {problem.Message}");
+        return paths.Select(p => PhoneCopy(stage, p)).ToList();
+    }
+    public static string PhoneCopy(string stage, string path) => Path.Combine(stage, ForeignName.Safe(Path.GetFileName(path)) ?? "file");
+
     private static FileEntry? Lookup(string path)
     {
         if (ArchivePath.Parse(path) is not { Inner.Length: > 0 } place) return null;
@@ -49,17 +76,18 @@ internal static class Places
     {
         if (Network.IsRoot(path) || Computer.IsRoot(path)) return null;
         if (Computer.IsDrive(path)) return Computer.Root;
+        if (PhonePath.Is(path)) return PhonePath.Parts(path) is { Length: > 1 } parts ? PhonePath.Normalize(PhonePath.Root + "\\" + string.Join('\\', parts[..^1])) : Computer.Root;
         if (Network.IsServer(path)) return Network.Root;
         if (Network.IsShare(path)) return @"\\" + Network.Parts(path)[0];
         if (!CollectionStore.IsCollection(path)) return Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(path));
         return CollectionStore.NameOf(path).Length > 0 ? CollectionStore.Root : null;
     }
 
-    public static string Normalize(string path) => Computer.IsRoot(path) ? Computer.Root : Network.IsRoot(path) ? Network.Root : Network.IsServer(path) ? @"\\" + Network.Parts(path)[0] : CollectionStore.IsCollection(path) ? CollectionStore.Root + CollectionStore.NameOf(path) : Path.GetFullPath(path);
+    public static string Normalize(string path) => PhonePath.Is(path) ? PhonePath.Normalize(path) : Computer.IsRoot(path) ? Computer.Root : Network.IsRoot(path) ? Network.Root : Network.IsServer(path) ? @"\\" + Network.Parts(path)[0] : CollectionStore.IsCollection(path) ? CollectionStore.Root + CollectionStore.NameOf(path) : Path.GetFullPath(path);
 
     /// <summary>A folder on disk for programs that need one.</summary>
     public static string RealFolder(string path) =>
-        Computer.IsRoot(path) || CollectionStore.IsCollection(path) || Network.IsRoot(path) || Network.IsServer(path) ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        PhonePath.Is(path) || Computer.IsRoot(path) || CollectionStore.IsCollection(path) || Network.IsRoot(path) || Network.IsServer(path) ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
         : ArchivePath.Parse(path) is { } place ? Path.GetDirectoryName(place.Archive)! : path;
 
     public static string NewFolder(string kind) => Directory.CreateDirectory(Path.Combine(Settings.CacheFolder, kind + "-" + Guid.NewGuid().ToString("N"))).FullName;

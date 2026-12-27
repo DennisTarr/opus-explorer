@@ -94,6 +94,8 @@ internal sealed class JobQueue
     public event Action? Finished;
     /// <summary>Comes from another thread.</summary>
     public event Action<string, Changes>? Changed;
+    /// <summary>Folders for the trees after work with a phone. Comes from another thread.</summary>
+    public event Action<List<string>>? FoldersTouched;
     public bool Busy { get { lock (_gate) return _waiting.Count + _running.Count > 0; } }
     public List<Job> Waiting { get { lock (_gate) return [.. _waiting]; } }
 
@@ -216,14 +218,17 @@ internal sealed class JobQueue
     internal FileJob RunFiles(Job owner, JobKind kind, IEnumerable<string> paths, string destination, CancellationToken token, Func<IAdmin> admin, bool staged)
     {
         FileJob job = null!;
-        bool tried = false;
+        paths = paths.ToList();
+        bool tried = false, from = paths.Any(PhonePath.Is), to = PhonePath.Is(destination), phone = from || to, hidden = destination.StartsWith(Settings.CacheFolder, StringComparison.OrdinalIgnoreCase);
         job = new FileJob(kind, paths, destination)
         {
+            Reader = from ? Phones.All : null,
+            Writer = to ? Phones.All : null,
             Admin = admin,
             OnConflict = c => Ask(() => Prompts.Conflict(Owner, c), new ConflictAnswer(ConflictChoice.Cancel)),
             OnError = (path, e) =>
             {
-                bool helps = !job.UsesAdmin && Elevation.Helps(e, path, destination);
+                bool helps = !phone && !job.UsesAdmin && Elevation.Helps(e, path, destination);
                 if (!helps || !Elevation.Always || tried) return Ask(() => Prompts.Error(Owner, path, e.Message, helps), ErrorChoice.Cancel);
                 tried = true; // when the helper does not start, the user decides
                 return ErrorChoice.Admin;
@@ -239,7 +244,9 @@ internal sealed class JobQueue
         {
             owner.Files = null;
             string what = job.Changes.Moved.Count + job.Changes.Files.Count is var n && n == 1 ? "1 file" : n + " files";
-            Remember($"{kind} {what} to {destination}", staged ? job.Changes.AsCreated() : job.Changes);
+            if (phone && !hidden) FoldersTouched?.Invoke(paths.Select(p => Path.GetDirectoryName(p) ?? "").Append(destination).Distinct().ToList());
+            // after a move from the phone the new file is the only one, undo must not take it away
+            if (!hidden && !to && !(from && kind == JobKind.Move)) Remember($"{kind} {what} to {destination}", staged ? job.Changes.AsCreated() : job.Changes);
         }
         Log.Write($"{kind} to {destination}: {job.State}, {job.FilesDone} done, {job.FilesSkipped} skipped, {job.Problems.Count} problems, {Texts.Size(job.BytesDone)}");
         foreach (var p in job.Problems) Log.Write($"  {p.Path}: {p.Message}");

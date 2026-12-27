@@ -33,6 +33,7 @@ Every folder is read in the background. When a network drive does not respond, t
 - Tabs that can be locked, tab groups
 - Details, list, icons, tiles and thumbnails, also of videos; sorting and grouping; saved formats for folders
 - Folders of pictures and videos open as thumbnails by themselves
+- Phones and cameras connected by USB: browse with thumbnails, view, copy, move, rename and delete
 - Viewer for pictures, text, PDF and everything Windows has a preview for
 - Flat view, quick filter, folder sizes, network computers
 
@@ -69,7 +70,8 @@ You need 64-bit Windows and the [.NET 10 Desktop Runtime (x64)](https://dotnet.m
 - **It takes over folder opening at the first start.** The previous state is saved and comes back when you switch it off in Settings > General or uninstall.
 - **Beside Directory Opus:** the two run together. At the first start it takes over your program buttons and only reads your Opus settings for that. If Opus catches folders first, the program asks whether to switch that part off; it is restored together with the rest.
 - **Links and junctions** are never followed when copying, moving or deleting. They are listed at the end.
-- **Not undoable:** permanent deletion, overwritten files and changes inside archives.
+- **Phones:** only tested with one Android phone, so copy before you move or delete there. A phone has no recycle bin, deleting is final. iPhones should only offer photos and videos for viewing and copying to the computer; that is untested.
+- **Not undoable:** everything that changes a phone, permanent deletion, overwritten files and changes inside archives.
 - **Missing compared to Directory Opus:** among other things synchronizing, FTP, slideshow, labels, metadata editing and scripting.
 - Programs that start `explorer.exe` directly still open Windows Explorer.
 

@@ -11,15 +11,16 @@ public enum JobState { Waiting, Running, Paused, Done, Cancelled }
 public enum ConflictChoice { Overwrite, OverwriteOlder, Skip, KeepBoth, Cancel }
 public enum ErrorChoice { Retry, Skip, Cancel, Admin }
 
-public sealed record Conflict(string Source, string Destination);
+/// <param name="New">Facts about the source, given when one of the two is not on a disk.</param>
+public sealed record Conflict(string Source, string Destination, FileEntry? New = null, FileEntry? Old = null);
 public sealed record ConflictAnswer(ConflictChoice Choice, bool ForAll = false);
 public sealed record JobProblem(string Path, string Message);
 
 /// <summary>Copies or moves files and folders. Runs on the calling thread; the questions are asked on that thread too.</summary>
 public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string destination)
 {
-    private readonly string[] _sources = sources.Select(Path.GetFullPath).ToArray();
-    private readonly string _destination = Path.GetFullPath(destination);
+    private readonly string[] _sources = sources.Select(s => PhonePath.Is(s) ? PhonePath.Normalize(s) : Path.GetFullPath(s)).ToArray();
+    private readonly string _destination = PhonePath.Is(destination) ? PhonePath.Normalize(destination) : Path.GetFullPath(destination);
     private readonly ManualResetEventSlim _go = new(true);
     private readonly List<JobProblem> _problems = [];
     private volatile bool _cancel;
@@ -66,6 +67,11 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
     public bool UsesAdmin { get; private set; }
     public event Action? Progress;
 
+    /// <summary>Has the sources when they are not on a disk.</summary>
+    public IFileStore? Reader { get; init; }
+    /// <summary>Has the destination when it is not on a disk.</summary>
+    public IFileStore? Writer { get; init; }
+
     /// <summary>Tests only: behave as if source and destination were on different volumes.</summary>
     internal bool ForceCopy { get; set; }
 
@@ -81,7 +87,7 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
         {
             IsCounting = true;
             foreach (string source in _sources)
-                if (kind == JobKind.Copy || ForceCopy || !SameRoot(source, _destination)) Measure(source); else FilesTotal++;
+                if (Reader != null && Writer != null ? kind == JobKind.Copy : kind == JobKind.Copy || ForceCopy || Reader != null || Writer != null || !SameRoot(source, _destination)) Measure(source); else FilesTotal++;
             IsCounting = false;
             foreach (string source in _sources) Transfer(source, _destination);
             State = JobState.Done;
@@ -98,6 +104,15 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
         CheckPoint();
         try
         {
+            if (Reader != null)
+            {
+                var item = Reader.Get(path);
+                if (!item.IsDirectory) { Interlocked.Add(ref _bytesTotal, item.Size); FilesTotal++; return; }
+                foreach (var entry in Reader.Read(path))
+                    if (entry.IsDirectory) Measure(entry.FullPath);
+                    else { Interlocked.Add(ref _bytesTotal, entry.Size); FilesTotal++; }
+                return;
+            }
             var attributes = File.GetAttributes(path);
             if (Links.IsLink(path, attributes)) return;
             if ((attributes & FileAttributes.Directory) == 0) { Interlocked.Add(ref _bytesTotal, new FileInfo(path).Length); FilesTotal++; return; }
@@ -123,13 +138,13 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
             Interlocked.Exchange(ref _fileSize, 0);
             CheckPoint();
             Progress?.Invoke();
-            try { TransferOnce(source, targetFolder); return; }
+            try { if (Reader != null || Writer != null) Through(source, targetFolder); else TransferOnce(source, targetFolder); return; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 Interlocked.Exchange(ref _bytesCurrent, 0);
                 var problem = e;
                 var choice = UsesAdmin && IsDenied(e) ? ErrorChoice.Admin : OnError?.Invoke(source, e) ?? ErrorChoice.Skip;
-                if (choice == ErrorChoice.Admin && Admin != null)
+                if (choice == ErrorChoice.Admin && Admin != null && Reader == null && Writer == null)
                 {
                     try { TransferAsAdmin(source, targetFolder); return; }
                     catch (Exception e2) when (e2 is IOException or UnauthorizedAccessException)
@@ -200,6 +215,134 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
         else TransferFile(source, target);
     }
 
+    /// <summary>Copies or moves one item from or to a phone. The questions come before anything is transferred, and an original goes last.</summary>
+    private void Through(string source, string targetFolder)
+    {
+        FileEntry item;
+        if (Reader != null) item = Reader.Get(source);
+        else
+        {
+            FileSystemInfo info = Directory.Exists(source) ? new DirectoryInfo(source) : new FileInfo(source);
+            item = new FileEntry(Path.GetDirectoryName(source)!, info.Name, info is FileInfo f ? f.Length : 0, info.LastWriteTime, info.Attributes);
+            if (item.IsLink) { _problems.Add(new JobProblem(source, "Link or junction, not transferred.")); return; }
+        }
+        // a name from the phone must not lead out of the folder
+        string name = Writer != null ? item.Name : ForeignName.Safe(item.Name.Replace('/', '_')) ?? throw new IOException($"\"{item.Name}\" is no name Windows can use.");
+        string target = Path.Combine(targetFolder, name);
+        bool same = Paths.Same(source, target);
+        if (same && kind == JobKind.Move) { FilesSkipped++; return; }
+        if (item.IsDirectory && !same && IsInside(targetFolder, source)) throw new IOException("The destination is inside the folder itself.");
+        if (same) target = Free(target);
+        var old = There(target);
+        if (kind == JobKind.Move && Reader != null && Writer != null && old == null && Writer.Move(item, targetFolder)) { _there.Clear(); FilesDone++; return; }
+
+        if (item.IsDirectory)
+        {
+            if (old is { IsDirectory: false }) throw new IOException("A file with the name of this folder already exists.");
+            var entries = (Reader != null ? Reader.Read(source) : DirectoryReader.Read(source)).ToList();
+            if (old == null)
+            {
+                if (Writer != null) { Writer.CreateFolder(target); _there.Clear(); }
+                else { Directory.CreateDirectory(target); Changes.Folders.Add(target); }
+            }
+            foreach (var entry in entries) Transfer(entry.FullPath, target);
+            if (old == null && Writer == null && item.Modified != default) Directory.SetLastWriteTime(target, item.Modified);
+            if (kind == JobKind.Move && !(Reader != null ? Reader.Read(source) : DirectoryReader.Read(source)).Any()) RemoveOriginal(item);
+            return;
+        }
+
+        if (old is { IsDirectory: true }) throw new IOException("A folder with the name of this file already exists.");
+        if (old != null)
+        {
+            switch (Ask(source, target, item, old))
+            {
+                case ConflictChoice.Skip: SkipFile(item.Size); return;
+                case ConflictChoice.KeepBoth: target = Free(target); old = null; break;
+                case ConflictChoice.OverwriteOlder when item.Modified <= old.Modified: SkipFile(item.Size); return;
+            }
+        }
+        long size;
+        try { size = Writer != null ? SendData(source, target, old, item) : CopyData(source, target, old != null, item); }
+        catch (SkippedException) { Interlocked.Exchange(ref _bytesCurrent, 0); SkipFile(item.Size); return; }
+        if (old != null) Changes.Overwritten++; else if (Writer == null) Changes.AddFile(target);
+        if (kind == JobKind.Move) RemoveOriginal(item);
+        Interlocked.Exchange(ref _bytesCurrent, 0);
+        Interlocked.Add(ref _bytesDone, size);
+        FilesDone++;
+    }
+
+    /// <summary>After a complete copy. When it fails the copy stays, so nothing is lost.</summary>
+    private void RemoveOriginal(FileEntry item)
+    {
+        try
+        {
+            if (Reader != null) { Reader.Delete(item); return; }
+            if (item.IsDirectory) { Eraser.RemoveFolder(item.FullPath); return; }
+            var now = new FileInfo(item.FullPath);
+            if (now.Length != item.Size || now.LastWriteTime != item.Modified) throw new IOException("It was changed while it was being copied.");
+            DeleteFile(item.FullPath);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _problems.Add(new JobProblem(item.FullPath, "Copied, but the original is still there: " + e.Message)); }
+    }
+
+    /// <summary>What the folders on the phone contain. Read once, asking again for every file would take long.</summary>
+    private readonly Dictionary<string, Dictionary<string, FileEntry>> _there = new(StringComparer.OrdinalIgnoreCase);
+
+    private FileEntry? There(string path)
+    {
+        string folder = Path.GetDirectoryName(path)!;
+        if (Writer == null)
+        {
+            if (Directory.Exists(path)) return new FileEntry(folder, Path.GetFileName(path), 0, default, FileAttributes.Directory);
+            return new FileInfo(path) is { Exists: true } file ? new FileEntry(folder, file.Name, file.Length, file.LastWriteTime, file.Attributes) : null;
+        }
+        if (!_there.TryGetValue(folder, out var names)) _there[folder] = names = Writer.Read(folder).DistinctBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(e => e.Name, StringComparer.OrdinalIgnoreCase);
+        return names.GetValueOrDefault(Path.GetFileName(path));
+    }
+
+    private string Free(string path)
+    {
+        if (There(path) is not { } old) return path;
+        string type = old.IsDirectory ? "" : Path.GetExtension(path), start = path[..^type.Length];
+        for (int i = 2; ; i++) if (There($"{start} ({i}){type}") == null) return $"{start} ({i}){type}";
+    }
+
+    /// <summary>Puts a file on the phone. An old one with this name goes only when the new one is there completely.</summary>
+    private long SendData(string source, string target, FileEntry? old, FileEntry item)
+    {
+        _skip = false;
+        Interlocked.Exchange(ref _fileSize, item.Size);
+        string file = source, folder = Path.GetDirectoryName(target)!, name = Path.GetFileName(target);
+        bool Report(long bytes)
+        {
+            Interlocked.Exchange(ref _bytesCurrent, Math.Min(bytes, item.Size));
+            Progress?.Invoke();
+            _go.Wait();
+            return _cancel || _skip;
+        }
+        Exception Stopped() => _cancel ? new OperationCanceledException() : new SkippedException();
+        try
+        {
+            if (Reader != null) // a phone cannot copy by itself, the file takes the way over this computer
+            {
+                file = Path.Combine(Path.GetTempPath(), "~oe" + Guid.NewGuid().ToString("N") + ".tmp");
+                if (!Reader.CopyTo(source, file, done => Report(done / 2))) throw Stopped();
+                if (new FileInfo(file).Length < item.Size) throw new IOException("The file has not arrived complete.");
+            }
+            string place = old == null ? target : Path.Combine(folder, "~oe" + Guid.NewGuid().ToString("N")[..8] + Path.GetExtension(name));
+            var made = Writer!.Send(file, place, item.Modified, done => Report(Reader != null ? (item.Size + done) / 2 : done)) ?? throw Stopped();
+            if (old != null)
+            {
+                try { Writer.Delete(old); }
+                catch (IOException) { Writer.Delete(made); throw; } // the old one stays as it was
+                Writer.Rename(made, name);
+            }
+            _there[folder][name] = made with { Name = name };
+            return item.Size;
+        }
+        finally { if (Reader != null) File.Delete(file); }
+    }
+
     private static bool IsInside(string path, string folder)
     {
         string parent = Path.TrimEndingDirectorySeparator(folder) + Path.DirectorySeparatorChar;
@@ -260,18 +403,18 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
         FilesDone++;
     }
 
-    private void SkipFile(string source)
+    private void SkipFile(string source) => SkipFile(new FileInfo(source).Length);
+    private void SkipFile(long size)
     {
         FilesSkipped++;
-        long size = new FileInfo(source).Length;
         Interlocked.Add(ref _bytesSkipped, size);
         Interlocked.Add(ref _bytesDone, size);
     }
 
-    private ConflictChoice Ask(string source, string target)
+    private ConflictChoice Ask(string source, string target, FileEntry? item = null, FileEntry? old = null)
     {
         if (_forAll is { } known) return known;
-        var answer = OnConflict?.Invoke(new Conflict(source, target)) ?? new ConflictAnswer(ConflictChoice.Skip);
+        var answer = OnConflict?.Invoke(new Conflict(source, target, item, old)) ?? new ConflictAnswer(ConflictChoice.Skip);
         if (answer.Choice == ConflictChoice.Cancel) { _cancel = true; throw new OperationCanceledException(); }
         if (answer.ForAll) _forAll = answer.Choice;
         return answer.Choice;
@@ -301,7 +444,7 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
         throw Failure(error);
     }
 
-    private long CopyData(string source, string target, bool overwrite)
+    private long CopyData(string source, string target, bool overwrite, FileEntry? item = null)
     {
         string temp = Path.Combine(Path.GetDirectoryName(target)!, "~oe" + Guid.NewGuid().ToString("N") + ".tmp");
         CopyProgress callback = (_, transferred, _, _, _, _, _, _, _) =>
@@ -313,11 +456,16 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
         };
         bool finished = false;
         _skip = false; // meant the file before
-        Interlocked.Exchange(ref _fileSize, new FileInfo(source).Length);
+        Interlocked.Exchange(ref _fileSize, item?.Size ?? new FileInfo(source).Length);
         try
         {
             int stop = 0;
-            if (!CopyFileExW(LongPath(source), LongPath(temp), callback, 0, ref stop, 1))
+            if (item != null)
+            {
+                if (!Reader!.CopyTo(source, temp, done => callback(0, done, 0, 0, 0, 0, 0, 0, 0) != 0)) throw _cancel ? new OperationCanceledException() : new SkippedException();
+                if (item.Modified != default) File.SetLastWriteTime(temp, item.Modified);
+            }
+            else if (!CopyFileExW(LongPath(source), LongPath(temp), callback, 0, ref stop, 1))
             {
                 int error = Marshal.GetLastPInvokeError();
                 if (_cancel) throw new OperationCanceledException();
@@ -326,7 +474,7 @@ public sealed class FileJob(JobKind kind, IEnumerable<string> sources, string de
             }
             GC.KeepAlive(callback);
             long size = new FileInfo(temp).Length;
-            if (size != new FileInfo(source).Length) throw new IOException("The file changed while it was being copied.");
+            if (item != null ? size < item.Size : size != new FileInfo(source).Length) throw new IOException(item != null ? $"Only {size:N0} of {item.Size:N0} bytes have arrived." : "The file changed while it was being copied.");
             if (overwrite) ClearReadOnly(target);
             if (!MoveFileExW(LongPath(temp), LongPath(target), overwrite ? 1u : 0u)) throw Failure(Marshal.GetLastPInvokeError());
             finished = true;

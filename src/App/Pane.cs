@@ -317,7 +317,7 @@ internal sealed class Pane : UserControl
         if (Places.Parent(Folder) is { } parent) Go(parent, Folder);
     }
 
-    public void Root() { if (IsCollection) Go(CollectionStore.Root); else if (Network.IsServer(Folder)) Go(Network.Root); else if (!Network.IsRoot(Folder) && Path.GetPathRoot(Folder) is { Length: > 0 } root) Go(root); }
+    public void Root() { if (PhonePath.Is(Folder)) Go(PhonePath.Root + "\\" + PhonePath.Parts(Folder)[0]); else if (IsCollection) Go(CollectionStore.Root); else if (Network.IsServer(Folder)) Go(Network.Root); else if (!Network.IsRoot(Folder) && Path.GetPathRoot(Folder) is { Length: > 0 } root) Go(root); }
     public void Back() => Step(Tab.Back, Tab.Forward);
     public void Forward() => Step(Tab.Forward, Tab.Back);
 
@@ -478,8 +478,9 @@ internal sealed class Pane : UserControl
 
         _crumbs.SuspendLayout();
         _crumbs.Items.Clear();
+        bool phone = PhonePath.Is(Folder);
         bool network = Network.IsRoot(Folder) || Network.Parts(Folder).Length > 0;
-        string root = Computer.IsRoot(Folder) ? Computer.Root : IsCollection ? CollectionStore.Root : network ? Network.Root : Path.GetPathRoot(Folder) ?? "", at = root;
+        string root = Computer.IsRoot(Folder) || phone ? Computer.Root : IsCollection ? CollectionStore.Root : network ? Network.Root : Path.GetPathRoot(Folder) ?? "", at = root;
         void Crumb(string text, string target)
         {
             var b = new ToolStripButton(text.Replace("&", "&&")) { ToolTipText = target };
@@ -488,9 +489,10 @@ internal sealed class Pane : UserControl
             _crumbs.Items.Add(new ToolStripLabel("›"));
         }
         _crumbs.Items.Add(new ToolStripLabel(Drives.Picture(root)));
-        Crumb(Computer.IsRoot(Folder) ? Computer.Title : IsCollection ? "File Collections" : network ? "Network" : root.TrimEnd('\\'), root);
+        Crumb(Computer.IsRoot(Folder) || phone ? Computer.Title : IsCollection ? "File Collections" : network ? "Network" : root.TrimEnd('\\'), root);
         if (network) at = @"\\";
-        foreach (string part in network ? Network.Parts(Folder) : Folder[root.Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries)) Crumb(part, at = Path.Combine(at, part));
+        if (phone) at = PhonePath.Root + "\\";
+        foreach (string part in phone ? PhonePath.Parts(Folder) : network ? Network.Parts(Folder) : Folder[root.Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries)) Crumb(part, at = Path.Combine(at, part));
         // a long path keeps its end visible
         for (int i = 3; i < _crumbs.Items.Count - 2 && _crumbs.Items.Cast<ToolStripItem>().Where(x => x.Available).Sum(x => x.GetPreferredSize(Size.Empty).Width + 2) > _crumbs.Width - 12; i += 2)
             _crumbs.Items[i].Available = _crumbs.Items[i + 1].Available = false; // the name with its arrow
@@ -620,7 +622,7 @@ internal sealed class Pane : UserControl
 
     public bool Flat => Tab.Flat;
     public FlatKind? FlatNow => Tab.Flat ? Tab.FlatAs : null;
-    public bool CanFlat => !(Computer.IsRoot(Folder) || IsCollection || Network.IsRoot(Folder) || Network.IsServer(Folder) || ArchivePath.Parse(Folder) != null);
+    public bool CanFlat => !(PhonePath.Is(Folder) || Computer.IsRoot(Folder) || IsCollection || Network.IsRoot(Folder) || Network.IsServer(Folder) || ArchivePath.Parse(Folder) != null);
     public void ToggleFlat() => SetFlat(Tab.Flat ? null : FlatKind.NoFolders);
     public void SetFlat(FlatKind? kind)
     {
@@ -634,6 +636,9 @@ internal sealed class Pane : UserControl
     public void Hint(string text) { _sizes.ForeColor = Color.FromArgb(0xB0, 0x50, 0); _sizes.Text = text; }
 
     public void Reload(string? select = null) { if (select != null) _selectNext = select; Read(true); }
+
+    /// <summary>The folder could not be read.</summary>
+    public bool Failed => _problem.Visible;
 
     private void Read(bool again)
     {
@@ -668,10 +673,16 @@ internal sealed class Pane : UserControl
                 else if (Computer.IsRoot(folder))
                 {
                     var drives = Drives.Usable();
-                    entries = drives.Select(d => new FileEntry(Computer.Root, d.Name, 0, default, FileAttributes.Directory)).ToList();
+                    entries = drives.Select(d => new FileEntry(Computer.Root, d.Name, 0, default, FileAttributes.Directory))
+                        .Concat(Phones.All.Names().Select(n => new FileEntry(PhonePath.Root + "\\", n, 0, default, FileAttributes.Directory))).ToList();
                     try { BeginInvoke(() => { foreach (var d in drives) List.DriveTexts[d.Name] = (d.Label, List.DriveTexts.GetValueOrDefault(d.Name).Free ?? ""); }); }
                     catch (InvalidOperationException) { return; } // the window has just been closed
                     foreach (var d in drives) ReadSpace(d);
+                }
+                else if (PhonePath.Is(folder))
+                {
+                    entries = Phones.All.List(folder, stop);
+                    if (PhonePath.Parts(folder).Length > 1 && Phones.All.Space(folder) is var (total, left)) (free, used) = (Texts.Size(left), Math.Clamp(1 - left / (double)Math.Max(1, total), 0, 1));
                 }
                 else if (Network.IsRoot(folder))
                 {
@@ -859,6 +870,7 @@ internal sealed class Pane : UserControl
                     try
                     {
                         if (folder.IsLink) { Show(path, 0, SizeState.Link); continue; }
+                        if (PhonePath.Is(path)) { Show(path, PhoneSize(path, stop), SizeState.Done); continue; }
                         var (size, state) = FolderSize.Count(path, stop, sum => Show(path, sum, SizeState.Counting), a => Places.Archives.ReadAll(a));
                         Show(path, size, state);
                     }
@@ -867,6 +879,8 @@ internal sealed class Pane : UserControl
                 }
             }) { IsBackground = true, Name = "Folder sizes" }.Start();
     }
+
+    private static long PhoneSize(string folder, CancellationToken stop) => Phones.All.List(folder, stop).Sum(e => e.IsDirectory ? PhoneSize(e.FullPath, stop) : e.Size);
 
     private void StopCounting()
     {
@@ -880,21 +894,22 @@ internal sealed class Pane : UserControl
     {
         var paths = Paths.Outermost(List.SelectedEntries().Select(e => e.FullPath).ToList()).ToArray();
         if (paths.Length == 0 || paths.Any(p => CollectionStore.IsCollection(p) || Computer.IsWhole(p))) return;
-        var packed = paths.Where(Places.InArchive).ToList();
-        string stage = packed.Count > 0 ? Places.NewFolder("drag") : "";
-        var real = paths.Select(p => ArchivePath.Parse(p) is { Inner.Length: > 0 } place ? Places.StagePath(stage, place) : p);
+        var packed = paths.Where(Places.NeedsCopy).ToList();
+        bool phone = packed.Any(PhonePath.Is);
+        string stage = phone ? Places.NewPhoneFolder() : packed.Count > 0 ? Places.NewFolder("drag") : "";
+        var real = paths.Select(p => PhonePath.Is(p) ? Places.PhoneCopy(stage, p) : ArchivePath.Parse(p) is { Inner.Length: > 0 } place ? Places.StagePath(stage, place) : p);
         Exception? failure = null;
         // other programs get the future paths, the files are unpacked at the moment they are dropped there
         void Dropping(object? sender, QueryContinueDragEventArgs e)
         {
             if (e.Action != DragAction.Drop || packed.Count == 0 || FromChildHandle(WindowFromPoint(Cursor.Position)) != null) return;
-            try { Cursor.Current = Cursors.WaitCursor; Places.Unpack(packed, stage, CancellationToken.None); }
+            try { Cursor.Current = Cursors.WaitCursor; if (phone) Places.Fetch(packed, stage, 500 << 20); else Places.Unpack(packed, stage, CancellationToken.None); }
             catch (Exception x) when (x is IOException or UnauthorizedAccessException) { failure = x; e.Action = DragAction.Cancel; }
         }
         _dragged = paths;
         _wasDrag = true;
         List.QueryContinueDrag += Dropping;
-        try { List.DoDragDrop(FileData(real, null), packed.Count > 0 ? DragDropEffects.Copy : DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link); }
+        try { List.DoDragDrop(FileData(real, null), packed.Count > 0 && !phone ? DragDropEffects.Copy : phone ? DragDropEffects.Copy | DragDropEffects.Move : DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link); }
         finally { List.QueryContinueDrag -= Dropping; _dragged = null; }
         if (failure is PasswordNeededException locked)
         {
@@ -955,6 +970,7 @@ internal sealed class Pane : UserControl
 
     private DragDropEffects DropEffect(DragEventArgs e, string folder, bool archive)
     {
+        if (PhonePath.Is(folder) && PhonePath.Parts(folder).Length < 2) return DragDropEffects.None;
         if ((_dragged ?? e.Data?.GetData(DataFormats.FileDrop)) is not string[] { Length: > 0 } paths)
         {
             bool possible = VirtualFiles.In(e.Data) && !(Computer.IsRoot(folder) || Network.IsRoot(folder) || Network.IsServer(folder) || CollectionStore.IsCollection(folder)); // a collection needs paths
@@ -968,7 +984,8 @@ internal sealed class Pane : UserControl
             return new[] { DragDropEffects.Copy, DragDropEffects.Move, DragDropEffects.Link }.FirstOrDefault(x => (e.AllowedEffect & x) != 0);
         }
         if (paths.Any(p => Inside(folder, p) || SamePath(Path.GetDirectoryName(p) ?? "", folder) && (e.KeyState & 8) == 0)) return DragDropEffects.None;
-        bool copy = (e.KeyState & 8) != 0 || (e.KeyState & 4) == 0 && (archive || !SamePath(Path.GetPathRoot(paths[0]) ?? "", Path.GetPathRoot(folder) ?? ""));
+        bool phone = PhonePath.Is(folder) || PhonePath.Is(paths[0]), one = phone && PhonePath.Parts(folder).Take(2).SequenceEqual(PhonePath.Parts(paths[0]).Take(2), StringComparer.OrdinalIgnoreCase);
+        bool copy = (e.KeyState & 8) != 0 || (e.KeyState & 4) == 0 && (archive || phone && !one || !SamePath(Path.GetPathRoot(paths[0]) ?? "", Path.GetPathRoot(folder) ?? ""));
         var wanted = copy ? DragDropEffects.Copy : DragDropEffects.Move;
         return (e.AllowedEffect & wanted) != 0 ? wanted : e.AllowedEffect & DragDropEffects.Copy;
     }
@@ -1028,6 +1045,7 @@ internal sealed class FolderTree : TreeView
         {
             var libraries = LibraryList.Read();
             var drives = Drives.Usable();
+            var phones = Phones.All.Names();
             var places = new List<(TreeNode Node, string Path, bool Drive)>();
             try
             {
@@ -1048,6 +1066,7 @@ internal sealed class FolderTree : TreeView
                     places.Add((Nodes[0], (string)Nodes[0].Tag!, false));
                     foreach (var d in drives) { var node = Node(d.Label, d.Name); Nodes.Add(node); places.Add((node, d.Name, true)); }
                     Nodes.Add(_network);
+                    ShowPhones(phones);
                     places.AddRange(LibraryFolders().Select(n => (n, (string)n.Tag!, false)));
                     if (_wanted.Length > 0) Reveal(_wanted);
                 });
@@ -1087,6 +1106,18 @@ internal sealed class FolderTree : TreeView
     {
         if (disposing) { Places.Collections.Changed -= CollectionChanged; Network.Changed -= NetworkChanged; _drag.Dispose(); }
         base.Dispose(disposing);
+    }
+
+    /// <summary>Phones stand above the network. One that was unplugged disappears.</summary>
+    public void ShowPhones(List<string> names)
+    {
+        if (IsDisposed || _network.TreeView != this) return; // the tree is not built yet, it asks by itself
+        var there = Nodes.Cast<TreeNode>().Where(n => n.Tag is string p && PhonePath.Is(p)).ToList();
+        _quiet = true;
+        foreach (var node in there.Where(n => !names.Contains(n.Text, StringComparer.OrdinalIgnoreCase))) node.Remove();
+        foreach (string name in names.Where(n => !there.Exists(t => t.Text.Equals(n, StringComparison.OrdinalIgnoreCase)))) Nodes.Insert(_network.Index, Node(name, PhonePath.Root + "\\" + name));
+        _quiet = false;
+        if (!Locked && PhonePath.Is(_wanted)) Reveal(_wanted);
     }
 
     private readonly TreeNode _network = Node("Network", Network.Root);
@@ -1222,7 +1253,7 @@ internal sealed class FolderTree : TreeView
 
     private static List<string> FolderNames(string path)
     {
-        var folders = (Network.IsServer(path) ? Network.Shares(path) : DirectoryReader.Read(path)).Where(e => e.IsDirectory && (e.Attributes & FileAttributes.System) == 0).ToList();
+        var folders = (PhonePath.Is(path) ? Phones.All.List(path) : Network.IsServer(path) ? Network.Shares(path) : DirectoryReader.Read(path)).Where(e => e.IsDirectory && (e.Attributes & FileAttributes.System) == 0).ToList();
         folders.Sort(new EntryComparer(SortColumn.Name, false));
         return folders.Select(e => e.Name).ToList();
     }

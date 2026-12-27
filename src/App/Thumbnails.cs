@@ -54,6 +54,12 @@ internal static class Thumbnails
     /// <summary>A real picture if there is any, otherwise the icon. For videos Windows gives the icon of the player when it cannot read the format, that tells nothing about the film.</summary>
     public static Bitmap? Best(string path, int size, int iconSize)
     {
+        if (PhonePath.Is(path))
+        {
+            if (!MediaFolder.IsVideo(path) && !MediaFolder.IsPicture(path) || Phones.All.Thumbnail(path) is not { } small) return null;
+            try { using var image = Image.FromStream(new MemoryStream(small)); return new Bitmap(image); }
+            catch (ArgumentException) { return null; }
+        }
         if (MediaFolder.IsVideo(path) && (Make(path, size, true) ?? Frame(path, size)) is { } picture) return picture;
         return (size == iconSize ? null : Make(path, size, true)) ?? Make(path, iconSize, false);
     }

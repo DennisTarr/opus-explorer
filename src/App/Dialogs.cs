@@ -37,11 +37,11 @@ internal static class Prompts
     public static ConflictAnswer Conflict(IWin32Window owner, Conflict conflict)
     {
         using var form = Dialog("File already exists", 640, 210);
-        static string About(string path) { var i = new FileInfo(path); return $"{Texts.Size(i.Length)}, {Texts.Date(i.LastWriteTime, DateTime.Now)}"; }
+        static string About(string path, FileEntry? known = null) { var i = new FileInfo(path); return $"{Texts.Size(known?.Size ?? i.Length)}, {Texts.Date(known?.Modified ?? i.LastWriteTime, DateTime.Now)}"; }
         form.Controls.Add(new Label
         {
             Bounds = new Rectangle(12, 12, 616, 120), AutoEllipsis = true, UseMnemonic = false,
-            Text = $"{Path.GetFileName(conflict.Destination)}\n\nNew:  {About(conflict.Source)}\n{Path.GetDirectoryName(conflict.Source)}\nOld:  {About(conflict.Destination)}\n{Path.GetDirectoryName(conflict.Destination)}",
+            Text = $"{Path.GetFileName(conflict.Destination)}\n\nNew:  {About(conflict.Source, conflict.New)}\n{Path.GetDirectoryName(conflict.Source)}\nOld:  {About(conflict.Destination, conflict.Old)}\n{Path.GetDirectoryName(conflict.Destination)}",
         });
         var all = new CheckBox { Text = "Do this for all further conflicts", AutoSize = true, Location = new Point(12, 138) };
         form.Controls.Add(all);

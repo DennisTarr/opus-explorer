@@ -26,10 +26,11 @@ internal static class ShellIcons
     public static int Index(string path, bool folder, Action done)
     {
         if (folder && Computer.IsRoot(path)) return Stock(94);
+        if (folder && PhonePath.IsWhole(path)) return Stock(PhonePath.Parts(path).Length == 1 ? 99 : 8); // a phone, a drive
         if (folder && Drives.Icon(path) is { } own) return own;
         if (folder) return Network.IsPlace(path) ? Stock(Network.IsRoot(path) ? 17 : Network.IsServer(path) ? 15 : 51) : ByType("folder", 0x10);
         string extension = Path.GetExtension(path);
-        if (!OwnIcon.Contains(extension) || path.StartsWith(@"\\")) return ByType(extension.Length == 0 ? "file" : "x" + extension, 0x80);
+        if (!OwnIcon.Contains(extension) || path.StartsWith(@"\\") || PhonePath.Is(path)) return ByType(extension.Length == 0 ? "file" : "x" + extension, 0x80);
         if (Known.TryGetValue(path, out int index)) return index;
         index = ByType("x" + extension, 0x80);
         if (Known.TryAdd(path, index)) Wanted.Add((path, done));

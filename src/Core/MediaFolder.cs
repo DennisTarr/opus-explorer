@@ -17,6 +17,8 @@ public static class MediaFolder
     /// <summary>By the name. A .ts may also be TypeScript.</summary>
     public static bool IsVideo(string path) => Videos.Contains(Path.GetExtension(path));
 
+    public static bool IsPicture(string path) => !IsVideo(path) && Types.Contains(Path.GetExtension(path));
+
     /// <summary>More than this share of the visible files are pictures or videos. Not when subfolders outnumber them: one cover picture does not make a photo folder.</summary>
     public static bool Is(IEnumerable<FileEntry> entries, int percent = 90)
     {
