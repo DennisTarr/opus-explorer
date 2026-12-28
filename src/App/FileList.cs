@@ -147,6 +147,7 @@ internal sealed class FileList : ListView
         DrawSubItem += (_, e) => DrawCell(e);
         SelectedIndexChanged += (_, _) => { if (_checks) Invalidate(); };
         ColumnClick += (_, e) => Sort(SortColumns[e.Column], SortBy == SortColumns[e.Column] ? !Descending : e.Column is 1 or 2);
+        _drag.Tick += (_, _) => WhileDragging();
         _iconPaint.Tick += (_, _) => { _iconPaint.Stop(); Invalidate(); };
     }
 
@@ -209,14 +210,14 @@ internal sealed class FileList : ListView
         SortColumn sort = format.Sort == SortColumn.Folder && !ShowFolder ? SortColumn.Name : format.Sort;
         bool changed = (SortBy, Descending, Group) != (sort, format.Descending, format.Group);
         (SortBy, Descending, Group) = (sort, format.Descending, format.Group);
-        if (Mode != format.View) Mode = format.View; else if (changed) Rebuild(true);
+        if (Mode != format.View) Mode = format.View; else if (changed) Rebuild(true, true);
     }
 
     public void GroupBy(SortColumn? column)
     {
         Group = column;
         _closed.Clear();
-        Rebuild(true);
+        Rebuild(true, true);
         SortChanged?.Invoke();
     }
 
@@ -353,7 +354,7 @@ internal sealed class FileList : ListView
     {
         SortBy = column;
         Descending = descending;
-        Rebuild(true);
+        Rebuild(true, true);
         SortChanged?.Invoke();
     }
 
@@ -442,9 +443,38 @@ internal sealed class FileList : ListView
         }
     }
 
-    private void Rebuild(bool keepSelection)
+    /// <summary>The selected entry the eye is on: the one with the focus if it can be seen, otherwise the first one that can.</summary>
+    /// <returns>Its place in the window. No place when it is out of sight, null without a selection.</returns>
+    private (string Path, Point? At)? Watched()
+    {
+        if (!IsHandleCreated || SelectedIndices.Count == 0) return null;
+        int top = Mode == ViewMode.Details ? SendMessageW(Handle, 0x1027, 0, 0).ToInt32() : 0, lines = SendMessageW(Handle, 0x1028, 0, 0).ToInt32(); // LVM_GETTOPINDEX, LVM_GETCOUNTPERPAGE
+        bool Seen(int i) => Mode == ViewMode.Details ? i >= top && i < top + Math.Max(1, lines) : ClientRectangle.IntersectsWith(GetItemRect(i));
+        int focused = FocusedItem?.Index ?? -1, index = focused >= 0 && SelectedIndices.Contains(focused) && EntryAt(focused) != null ? focused : -1;
+        if (index < 0 || !Seen(index)) index = SelectedIndices.Cast<int>().Where(i => EntryAt(i) != null && Seen(i)).DefaultIfEmpty(index).First();
+        if (index < 0) index = SelectedIndices.Cast<int>().Where(i => EntryAt(i) != null).DefaultIfEmpty(-1).First();
+        return EntryAt(index) is { } entry ? (entry.FullPath, Seen(index) ? GetItemRect(index).Location : null) : null;
+    }
+
+    /// <summary>Scrolls so that the entry is where it was. One that was out of sight comes to the middle.</summary>
+    private void PutBack(string path, Point? at)
+    {
+        int index = _rows.FindIndex(e => e != null && string.Equals(e.FullPath, path, StringComparison.OrdinalIgnoreCase));
+        if (index < 0) return; // in a closed group or filtered
+        EnsureVisible(index);
+        var now = GetItemRect(index);
+        var to = at ?? new Point((ClientSize.Width - now.Width) / 2, (ClientSize.Height - now.Height) / 2);
+        // LVM_SCROLL in pixels: the details move by whole lines, the list by whole columns. Windows stops at both ends
+        if (Mode == ViewMode.List) SendMessageW(Handle, 0x1014, (int)Math.Round((now.X - to.X) / (double)Math.Max(1, CellWidth + 4)) * (CellWidth + 4), 0);
+        else SendMessageW(Handle, 0x1014, 0, Mode == ViewMode.Details ? (int)Math.Round((now.Y - to.Y) / (double)now.Height) * now.Height : now.Y - to.Y);
+        EnsureVisible(index);
+    }
+
+    /// <param name="hold">The order changes: the selected entry stays where it is in the window, the others move around it.</param>
+    private void Rebuild(bool keepSelection, bool hold = false)
     {
         if (IsDisposed) return;
+        var watched = hold ? Watched() : null;
         var selected = keepSelection ? SelectedEntries().Select(e => e.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase) : [];
         string? focused = keepSelection ? FocusedEntry?.FullPath : null;
         int top = keepSelection && IsHandleCreated && Mode == ViewMode.Details && _rows.Count > 0 ? TopItem?.Index ?? 0 : 0;
@@ -490,6 +520,7 @@ internal sealed class FileList : ListView
             else if (!keepSelection) EnsureVisible(0);
         }
         EndUpdate();
+        if (watched is { } one && _rows.Count > 0) PutBack(one.Path, one.At);
         ShowSortArrow();
         Invalidate();
     }
@@ -567,6 +598,49 @@ internal sealed class FileList : ListView
         catch (InvalidOperationException) { } // the window has just been closed
     }
 
+    // Scrolling while something is dragged over the first or last line
+
+    private readonly System.Windows.Forms.Timer _drag = new() { Interval = 80 };
+    private int _dragWay;
+    private long _dragSince;
+
+    public void ShowDrag(Point screen)
+    {
+        int way = DragWay(PointToClient(screen));
+        if (way != _dragWay) (_dragWay, _dragSince) = (way, Environment.TickCount64);
+        if (way == 0) _drag.Stop(); else _drag.Start();
+    }
+
+    public void EndDrag()
+    {
+        _drag.Stop();
+        _dragWay = 0;
+    }
+
+    /// <returns>-1 at the start of the list, 1 at its end. The list view goes sideways.</returns>
+    private int DragWay(Point at)
+    {
+        if (_rows.Count == 0) return 0;
+        if (Mode == ViewMode.List) return at.X < 24 ? -1 : at.X >= ClientSize.Width - 24 ? 1 : 0;
+        int line = Mode == ViewMode.Details ? _rowHeight.ImageSize.Height + 1 : 40, top = 0;
+        if (Mode == ViewMode.Details && GetWindowRect(SendMessageW(Handle, 0x101F, 0, 0), out var header)) top = header.Bottom - header.Top; // LVM_GETHEADER
+        return at.Y < top + line ? -1 : at.Y >= ClientSize.Height - line ? 1 : 0;
+    }
+
+    private void WhileDragging()
+    {
+        if (MouseButtons == MouseButtons.None || DragWay(PointToClient(Cursor.Position)) != _dragWay) { EndDrag(); return; }
+        long time = Environment.TickCount64 - _dragSince;
+        if (time < 300) return; // a drop on the line at the edge must stay possible
+        int steps = time < 2000 ? 1 : time < 4000 ? 3 : 8; // long folders go faster after a while
+        // LVM_SCROLL: the details move by whole lines, the list by columns
+        if (Mode == ViewMode.List) { if (time / 80 % 4 == 0) SendMessageW(Handle, 0x1014, _dragWay, 0); }
+        else SendMessageW(Handle, 0x1014, 0, _dragWay * (Mode == ViewMode.Details ? steps * GetItemRect(TopItem?.Index ?? 0).Height : 12 + 8 * steps));
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct Box { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Box box);
+
     protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
     protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); BeginInvoke(() => { ShowSortArrow(); Space(); }); }
@@ -586,7 +660,7 @@ internal sealed class FileList : ListView
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _iconPaint.Dispose(); _rowHeight.Dispose(); _tile?.Dispose(); }
+        if (disposing) { _drag.Dispose(); _iconPaint.Dispose(); _rowHeight.Dispose(); _tile?.Dispose(); }
         base.Dispose(disposing);
     }
 

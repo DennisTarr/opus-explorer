@@ -35,7 +35,7 @@ internal static class Program
         Application.ThreadException += (_, e) =>
         {
             Log.Write("Error: " + e.Exception);
-            MessageBox.Show(e.Exception.Message + "\n\nDetails are in the log.", "Opus Explorer", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(e.Exception.Message + (Log.On ? "\n\nDetails are in the log." : "\n\nIf this happens again, switch on the log in Settings > General. It then notes the details."), "Opus Explorer", MessageBoxButtons.OK, MessageBoxIcon.Error);
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write("Fatal error: " + e.ExceptionObject);
         Log.Write("Started " + Application.ProductVersion);

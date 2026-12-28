@@ -116,6 +116,8 @@ internal sealed class Settings
     public bool KeepOpusHook { get; set; }
     /// <summary>Asks whether to wake up a computer when one of its folders is opened and it does not respond.</summary>
     public bool OfferWake { get; set; } = true;
+    /// <summary>Writes log.txt, for troubleshooting. Off unless the user wants it.</summary>
+    public bool Logging { get; set; }
     /// <summary>How long to wait for it.</summary>
     public int WakeSeconds { get; set; } = 180;
     public List<OpusExplorer.Core.WakeTarget> WakeTargets { get; set; } = [];
@@ -140,7 +142,7 @@ internal sealed class Settings
     /// <summary>For unpacked files. Not in the roaming profile.</summary>
     public static string CacheFolder => Folder.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), StringComparison.OrdinalIgnoreCase)
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Opus Explorer", "cache") : Path.Combine(Folder, "cache");
-    private static string File => Path.Combine(Folder, "settings.json");
+    internal static string File => Path.Combine(Folder, "settings.json");
 
     public static Settings Load()
     {
@@ -222,14 +224,47 @@ internal sealed class Settings
     }
 }
 
+/// <summary>Writes nothing, neither to the disk nor to the log window, unless it is switched on in the settings.</summary>
 internal static class Log
 {
     private static readonly Lock Gate = new();
     private static string FilePath => Path.Combine(Settings.Folder, "log.txt");
     public static event Action<string>? Added;
 
+    private static bool _on;
+    private static DateTime _read;
+    /// <summary>Read from the settings file, so that it also counts for other windows, the desktop helper and the administrator helper.</summary>
+    public static bool On
+    {
+        get
+        {
+            lock (Gate)
+            {
+                try
+                {
+                    var time = File.GetLastWriteTimeUtc(Settings.File); // year 1601 without a file
+                    if (time == _read) return _on;
+                    using var file = new FileStream(Settings.File, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var json = JsonDocument.Parse(file);
+                    _on = json.RootElement.TryGetProperty(nameof(Settings.Logging), out var value) && value.ValueKind == JsonValueKind.True;
+                    _read = time;
+                }
+                catch (FileNotFoundException) { _on = false; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { } // as before
+                return _on;
+            }
+        }
+    }
+
+    public static bool Exists => File.Exists(FilePath) || File.Exists(FilePath + ".old");
+    public static void Delete()
+    {
+        lock (Gate) { File.Delete(FilePath); File.Delete(FilePath + ".old"); }
+    }
+
     public static void Write(string text)
     {
+        if (!On) return;
         string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {text}";
         lock (Gate)
         {

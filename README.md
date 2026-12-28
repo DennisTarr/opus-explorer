@@ -49,7 +49,7 @@ Every folder is read in the background. When a network drive does not respond, t
 - Toolbars can be moved to all four sides and edited with the right mouse button, with your own program and folder buttons
 - Hotkeys, colours and text size can be changed
 
-No account, no advertising, no usage data. The program only uses your local network: for shared folders, and for Wake-on-LAN.
+No account, no advertising, no usage data, and no log unless you switch it on in Settings > General for troubleshooting. The program only uses your local network: for shared folders, and for Wake-on-LAN.
 
 ## Install
 

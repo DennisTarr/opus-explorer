@@ -68,6 +68,8 @@ internal sealed class Pane : UserControl
     public event Action? SelectionShown, ViewChanged, CopyWanted, SwapWanted;
     /// <summary>A folder has been opened and read.</summary>
     public event Action<string>? Visited;
+    /// <summary>What a folder on a drive contains now, also after a change by another program.</summary>
+    public event Action<string, IReadOnlyList<FileEntry>>? FolderRead;
     public event Action<Point>? HistoryWanted;
     /// <summary>A computer does not respond: its name, the folder, and whether the user has just opened it.</summary>
     public event Action<string, string, bool>? Unanswered;
@@ -749,6 +751,7 @@ internal sealed class Pane : UserControl
         _freeText = free;
         _used = used;
         if (!again && entries != null) Visited?.Invoke(folder);
+        if (entries != null && !Tab.Flat && !_inArchive && !IsCollection && !Computer.IsRoot(folder) && !Network.IsRoot(folder)) FolderRead?.Invoke(folder, entries);
         if (!again) ChooseFormat(entries ?? []); // not while the folder is being looked at
         List.SetEntries(entries ?? [], again);
         _problem.Visible = entries == null;
@@ -928,12 +931,13 @@ internal sealed class Pane : UserControl
         {
             _rightDrag = (e.KeyState & 2) != 0;
             e.Effect = Effect(e);
-            if (target == Tree) Tree.ShowDrop(new Point(e.X, e.Y), e.Effect != DragDropEffects.None);
+            if (target == Tree) Tree.ShowDrop(new Point(e.X, e.Y), e.Effect != DragDropEffects.None); else List.ShowDrag(new Point(e.X, e.Y));
         };
-        target.DragLeave += (_, _) => Tree.EndDrop();
+        target.DragLeave += (_, _) => { Tree.EndDrop(); List.EndDrag(); };
         target.DragDrop += (_, e) =>
         {
             Tree.EndDrop();
+            List.EndDrag();
             var effect = Effect(e);
             if (effect != DragDropEffects.None && folder(e) is { } place && !HasPaths(e) && VirtualFiles.In(e.Data)) { TakeVirtual(e, place); return; }
             if (effect == DragDropEffects.None || folder(e) is not { } to || (_dragged ?? e.Data?.GetData(DataFormats.FileDrop)) is not string[] paths) return;
@@ -1200,35 +1204,58 @@ internal sealed class FolderTree : TreeView
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")] private static extern nint SendMessage(nint window, int message, nint w, nint l);
 
+    private static IEnumerable<TreeNode> All(TreeNodeCollection nodes) => nodes.Cast<TreeNode>().SelectMany(n => All(n.Nodes).Prepend(n));
+
+    /// <summary>The levels already read that show one of these folders.</summary>
+    private List<TreeNode> Read(IReadOnlyCollection<string> folders) => All(Nodes).Where(n => n.Tag is string p && !IsUnread(n) && folders.Any(f => Pane.SamePath(f, p))).ToList();
+
     /// <summary>Reads levels again in which folders were added or removed. Open levels stay open.</summary>
     public async void Reread(IReadOnlyCollection<string> folders)
     {
-        static IEnumerable<TreeNode> All(TreeNodeCollection nodes) => nodes.Cast<TreeNode>().SelectMany(n => All(n.Nodes).Prepend(n));
         bool removed = false;
-        foreach (var node in All(Nodes).Where(n => n.Tag is string p && !IsUnread(n) && folders.Any(f => Pane.SamePath(f, p))).ToList())
-        {
-            string path = (string)node.Tag!;
-            List<string> names;
-            try { names = await Task.Factory.StartNew(() => FolderNames(path), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; } // stays as it was
-            if (IsDisposed) return;
-            if (node.TreeView != this || IsUnread(node)) continue;
-            var there = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
-            _quiet = true;
-            BeginUpdate();
-            foreach (var gone in node.Nodes.Cast<TreeNode>().Where(n => !there.Contains(n.Text)).ToList()) { gone.Remove(); removed = true; }
-            var known = new HashSet<string>(node.Nodes.Cast<TreeNode>().Select(n => n.Text), StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < names.Count; i++) if (!known.Contains(names[i])) node.Nodes.Insert(i, Node(names[i], Path.Combine(path, names[i])));
-            EndUpdate();
-            _quiet = false;
-        }
+        foreach (var node in Read(folders)) removed |= await Refresh(node);
+        if (removed && !IsDisposed && !Locked) Reveal(_wanted);
+    }
+
+    /// <summary>A pane has just read this folder. Other programs may have added or removed folders in it.</summary>
+    public void Take(string folder, IReadOnlyList<FileEntry> entries)
+    {
+        var nodes = Read([folder]);
+        if (nodes.Count == 0) return;
+        var names = FolderNames(entries);
+        bool removed = false;
+        foreach (var node in nodes) removed |= Update(node, names);
         if (removed && !Locked) Reveal(_wanted);
+    }
+
+    /// <returns>Whether folders have disappeared.</returns>
+    private async Task<bool> Refresh(TreeNode node)
+    {
+        string path = (string)node.Tag!;
+        List<string> names;
+        try { names = await Task.Factory.StartNew(() => FolderNames(path), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; } // stays as it was
+        return !IsDisposed && node.TreeView == this && !IsUnread(node) && Update(node, names);
+    }
+
+    private bool Update(TreeNode node, List<string> names)
+    {
+        var there = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+        var known = new HashSet<string>(node.Nodes.Cast<TreeNode>().Select(n => n.Text), StringComparer.OrdinalIgnoreCase);
+        if (there.SetEquals(known)) return false;
+        string path = (string)node.Tag!;
+        _quiet = true;
+        BeginUpdate();
+        foreach (var gone in node.Nodes.Cast<TreeNode>().Where(n => !there.Contains(n.Text)).ToList()) gone.Remove();
+        for (int i = 0; i < names.Count; i++) if (!known.Contains(names[i])) node.Nodes.Insert(i, Node(names[i], Path.Combine(path, names[i])));
+        EndUpdate();
+        _quiet = false;
+        return !known.IsSubsetOf(there);
     }
 
     /// <summary>Takes a deleted folder out of the tree.</summary>
     public void Remove(string path)
     {
-        static IEnumerable<TreeNode> All(TreeNodeCollection nodes) => nodes.Cast<TreeNode>().SelectMany(n => All(n.Nodes).Prepend(n));
         _quiet = true;
         foreach (var node in All(Nodes).Where(n => n.Parent != null && n.Tag is string p && Pane.SamePath(p, path)).ToList()) node.Remove();
         _quiet = false;
@@ -1251,9 +1278,11 @@ internal sealed class FolderTree : TreeView
 
     private static bool IsUnread(TreeNode node) => node.Nodes.Count == 1 && node.Nodes[0].Tag == null;
 
-    private static List<string> FolderNames(string path)
+    private static List<string> FolderNames(string path) => FolderNames(PhonePath.Is(path) ? Phones.All.List(path) : Network.IsServer(path) ? Network.Shares(path) : DirectoryReader.Read(path));
+
+    private static List<string> FolderNames(IEnumerable<FileEntry> entries)
     {
-        var folders = (PhonePath.Is(path) ? Phones.All.List(path) : Network.IsServer(path) ? Network.Shares(path) : DirectoryReader.Read(path)).Where(e => e.IsDirectory && (e.Attributes & FileAttributes.System) == 0).ToList();
+        var folders = entries.Where(e => e.IsDirectory && (e.Attributes & FileAttributes.System) == 0).ToList();
         folders.Sort(new EntryComparer(SortColumn.Name, false));
         return folders.Select(e => e.Name).ToList();
     }
@@ -1290,15 +1319,23 @@ internal sealed class FolderTree : TreeView
         int reveal = ++_reveal;
         _wanted = path;
         TreeNode? node = null;
+        bool fresh = false;
         while (true)
         {
             // the longest match, so that the library Documents wins over C:
-            var level = node != null ? node.Nodes.Cast<TreeNode>() : Nodes.Cast<TreeNode>().Concat(LibraryFolders());
-            var next = level.Where(n => n.Tag is string p && Contains(p, path)).MaxBy(n => ((string)n.Tag!).Length);
+            TreeNode? Next() => (node != null ? node.Nodes.Cast<TreeNode>() : Nodes.Cast<TreeNode>().Concat(LibraryFolders())).Where(n => n.Tag is string p && Contains(p, path)).MaxBy(n => ((string)n.Tag!).Length);
+            var next = Next();
+            if (next == null && node?.Tag is string at && !Network.IsRoot(at) && !CollectionStore.IsCollection(at) && !fresh)
+            {
+                await Refresh(node); // another program may have made the folder after this level was read
+                if (reveal != _reveal || IsDisposed) return;
+                next = Next();
+            }
             if (next == null) break;
             node = next;
             if (Pane.SamePath((string)node.Tag!, path)) break;
-            if (IsUnread(node)) await Fill(node);
+            fresh = IsUnread(node);
+            if (fresh) await Fill(node);
             if (reveal != _reveal || IsDisposed) return;
         }
         if (node == null) return;

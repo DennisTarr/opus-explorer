@@ -92,6 +92,12 @@ internal sealed class MainForm : Form
             pane.TreeClosed += ShowButtons;
             pane.ViewChanged += ShowButtons;
             pane.Visited += AddHistory;
+            pane.FolderRead += (folder, entries) =>
+            {
+                if (_jobs.Busy) return; // temporary folders. Everything is read again when the jobs are done
+                _upper.Tree.Take(folder, entries);
+                _lower.Tree.Take(folder, entries);
+            };
             pane.SavedFormat = folder => Paths.Nearest(folder, _settings.FolderFormats, f => f.Path, f => f.Below)?.Format;
             pane.Moved += (from, to) => Follow(pane, from, to);
             pane.AddressOf = server => _settings.WakeTargets.Find(t => t.Is(server))?.Address ?? "";
@@ -401,7 +407,7 @@ internal sealed class MainForm : Form
                 folder => work.OrAsAdmin(folder, () => Eraser.Delete(folder), a => a.Delete(folder)));
             TreesChanged(step.Changes);
             foreach (var p in problems) Log.Write($"  {p.Path}: {p.Message}");
-            string text = problems.Count == 0 ? "" : $"{problems.Count} item(s) could not be taken back:\n\n" + string.Join("\n", problems.Take(10).Select(p => $"{p.Path}\n    {p.Message}"));
+            string text = problems.Count == 0 ? "" : $"{problems.Count} item(s) could not be taken back:\n\n" + string.Join("\n", problems.Select(p => $"{p.Path}\n    {p.Message}"));
             if (step.Changes.Overwritten > 0) text += $"\n\n{step.Changes.Overwritten} file(s) had been overwritten. Their old contents cannot come back.";
             if (text.Length > 0) work.Tell(text.Trim());
         });

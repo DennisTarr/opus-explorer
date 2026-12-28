@@ -252,8 +252,7 @@ internal sealed class JobQueue
         foreach (var p in job.Problems) Log.Write($"  {p.Path}: {p.Message}");
         if (job.State == JobState.Cancelled) throw new OperationCanceledException();
         if (job.Problems.Count > 0)
-            Tell($"{job.Problems.Count} item(s) were not transferred:\n\n" + string.Join("\n", job.Problems.Take(10).Select(p => $"{p.Path}\n    {p.Message}")) +
-                (job.Problems.Count > 10 ? "\n\nThe rest is in the log." : ""));
+            Tell($"{job.Problems.Count} item(s) were not transferred:\n\n" + string.Join("\n", job.Problems.Select(p => $"{p.Path}\n    {p.Message}")));
         return job;
     }
 
@@ -262,7 +261,7 @@ internal sealed class JobQueue
     internal void Tell(string text, bool warning = true)
     {
         if (_closing) return;
-        try { Owner.BeginInvoke(() => MessageBox.Show(Owner, text, "Opus Explorer", MessageBoxButtons.OK, warning ? MessageBoxIcon.Warning : MessageBoxIcon.Information)); } catch (InvalidOperationException) { }
+        try { Owner.BeginInvoke(() => { if (text.Count(c => c == '\n') > 24) Prompts.Long(Owner, text); else MessageBox.Show(Owner, text, "Opus Explorer", MessageBoxButtons.OK, warning ? MessageBoxIcon.Warning : MessageBoxIcon.Information); }); } catch (InvalidOperationException) { }
     }
 
     // Windows

@@ -82,6 +82,15 @@ internal static class Prompts
         return form.ShowDialog(owner) switch { DialogResult.Yes => ErrorChoice.Admin, DialogResult.Retry => ErrorChoice.Retry, DialogResult.Ignore => ErrorChoice.Skip, _ => ErrorChoice.Cancel };
     }
 
+    /// <summary>A message that is too long for a message box, such as many files with problems.</summary>
+    public static void Long(IWin32Window owner, string text)
+    {
+        using var form = Dialog("Opus Explorer", 700, 440);
+        form.Controls.Add(new TextBox { Bounds = new Rectangle(12, 12, 676, 377), Multiline = true, ReadOnly = true, WordWrap = false, ScrollBars = ScrollBars.Both, BackColor = Color.White, MaxLength = 0, TabStop = false, Text = text.ReplaceLineEndings() });
+        Buttons(form, ("Close", DialogResult.Cancel));
+        form.ShowDialog(owner);
+    }
+
     private static Form Dialog(string title, int width, int height) => new()
     {
         Text = title, ClientSize = new Size(width, height), Font = new Font("Tahoma", 9f), FormBorderStyle = FormBorderStyle.FixedDialog,
@@ -107,7 +116,7 @@ internal sealed class LogForm : Form
 {
     public LogForm()
     {
-        Text = "Log";
+        Text = Log.On ? "Log" : "Log (switched off, see Settings > General)";
         Size = new Size(900, 500);
         StartPosition = FormStartPosition.CenterParent;
         var box = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Font = new Font("Consolas", 9f), BackColor = Color.White };

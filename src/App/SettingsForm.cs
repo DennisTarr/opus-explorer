@@ -94,6 +94,16 @@ internal sealed class SettingsForm : Form
         var customize = new Button { Text = "Customize toolbars...", Bounds = new Rectangle(14, y + 4, 160, 27) };
         customize.Click += (_, _) => { Close(); toolbars(); };
         general.Controls.Add(customize);
+        y += 42;
+        int logLine = y;
+        Check(general, "Keep a log for troubleshooting (with file names, only on this PC)", settings.Logging, v => settings.Logging = v);
+        var clear = new Button { Text = "Delete log", Bounds = new Rectangle(396, logLine - 4, 92, 27), Enabled = Log.Exists };
+        clear.Click += (_, _) =>
+        {
+            try { Log.Delete(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { MessageBox.Show(this, e.Message, "Delete log", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            clear.Enabled = Log.Exists;
+        };
+        general.Controls.Add(clear);
 
         var look = Page("Appearance");
         y = 14;
